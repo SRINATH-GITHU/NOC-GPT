@@ -1,0 +1,21 @@
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+venv/
+*.egg-info/
+
+# Models and indexes (too large for git)
+models/
+index/
+
+# MLflow runs
+mlflow/
+
+# Data (regenerate from script)
+data/
+
+# VS Code
+.vscode/

@@ -1,0 +1,31 @@
+# Data + ML
+pandas==2.2.2
+numpy==1.26.4
+scikit-learn==1.5.1
+xgboost==2.1.1
+joblib==1.4.2
+
+# Experiment tracking
+mlflow==2.14.1
+
+# Embeddings + vector search
+sentence-transformers==3.0.1
+faiss-cpu==1.8.0
+torch==2.3.1
+
+# LLM
+groq>=0.9.0
+httpx==0.27.2
+python-dotenv>=1.0.0
+
+# API
+fastapi==0.111.1
+uvicorn==0.30.1
+pydantic==2.8.2
+
+# Dashboard
+streamlit==1.36.0
+
+# Task queue
+celery==5.4.0
+redis==5.0.7
