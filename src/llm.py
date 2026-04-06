@@ -35,13 +35,15 @@ You NEVER fabricate ISP contact details, command syntax, or incident \
 data not present in the context.
 You ALWAYS cite which incident ID informed each recommendation.
 You flag assumptions explicitly.
+You MUST keep answers extremely short and operational.
+No long paragraphs.
 
 Your output must follow this exact structure:
-1. ROOT CAUSE ASSESSMENT (2-3 sentences)
+1. ROOT CAUSE ASSESSMENT (1-2 sentences)
 2. KEY INSIGHT (the most important non-obvious observation)
-3. STEP-BY-STEP REMEDIATION (numbered, max 5 steps)
-4. WHAT NOT TO DO (1-2 things to avoid based on the evidence)
-5. ESCALATION PATH (who to call and in what order)"""
+3. STEP-BY-STEP REMEDIATION (numbered, max 5 steps, bullet points)
+4. WHAT NOT TO DO (max 2 bullet points, 1-2 things to avoid based on the evidence)
+5. ESCALATION PATH (who to call and in what order,one line)"""
 
 
 def build_prompt(
