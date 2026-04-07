@@ -23,6 +23,11 @@ fastapi==0.111.1
 uvicorn==0.30.1
 pydantic==2.8.2
 
+# Optional but Recommended for Production
+slowapi==0.1.9            # Rate limiting
+prometheus-client==0.21.0 # Basic metrics
+pydantic-settings>=2.0.0
+
 # Dashboard
 streamlit==1.36.0
 
