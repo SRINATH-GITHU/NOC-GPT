@@ -15,12 +15,23 @@ Run standalone test:
     python src/retriever.py
 """
 
+
+"""
+retriever.py
+------------
+Semantic similarity search with hot-reload support.
+
+The retriever can be reloaded at runtime without restarting
+the API process. Thread safety is guaranteed by a RLock —
+reads and writes never overlap.
+"""
+
 import json
+import threading
 import numpy as np
 import faiss
 from sentence_transformers import SentenceTransformer
 from embeddings import embed_query, MODEL_NAME
-
 
 INDEX_DIR = "index"
 
@@ -28,29 +39,55 @@ INDEX_DIR = "index"
 class NOCRetriever:
 
     def __init__(self):
-        print("Loading indexes and metadata...")
-        self.combined_idx   = faiss.read_index(f"{INDEX_DIR}/faiss_index.bin")
-        self.problem_idx    = faiss.read_index(f"{INDEX_DIR}/faiss_problem_index.bin")
-        self.combined_emb   = np.load(f"{INDEX_DIR}/embeddings.npy")
-        self.problem_emb    = np.load(f"{INDEX_DIR}/problem_embeddings.npy")
-        self.model          = SentenceTransformer(MODEL_NAME)
-        self.metadata       = self._load_metadata()
-        print(f"Retriever ready — {self.combined_idx.ntotal} incidents indexed")
+        self._lock = threading.RLock()
+        self._load()
+        print(f"Retriever ready — {self._combined_idx.ntotal} incidents indexed")
 
-    def _load_metadata(self) -> list:
+    def _load(self):
+        """
+        Internal loader. Always reads fresh from disk.
+        Called at init and during hot-reload.
+        """
+        combined_idx = faiss.read_index(f"{INDEX_DIR}/faiss_index.bin")
+        problem_idx  = faiss.read_index(f"{INDEX_DIR}/faiss_problem_index.bin")
+        combined_emb = np.load(f"{INDEX_DIR}/embeddings.npy")
+        problem_emb  = np.load(f"{INDEX_DIR}/problem_embeddings.npy")
+
         with open(f"{INDEX_DIR}/metadata.json", "r", encoding="utf-8") as f:
-            return json.load(f)
+            metadata = json.load(f)
+
+        # Swap atomically under lock
+        with self._lock:
+            self._combined_idx = combined_idx
+            self._problem_idx  = problem_idx
+            self._combined_emb = combined_emb
+            self._problem_emb  = problem_emb
+            self._metadata     = metadata
+
+    def reload(self):
+        """
+        Hot-reload all indexes and metadata from disk.
+        Called by the watcher thread when new files are detected.
+        Safe to call while the API is serving requests.
+        """
+        print("[Retriever] Reloading indexes from disk...")
+        self._load()
+        print(f"[Retriever] Reload complete — "
+              f"{self._combined_idx.ntotal} incidents now indexed")
 
     def _category_indices(self, category: str) -> list:
-        return [i for i, m in enumerate(self.metadata)
-                if m["noc_category"] == category]
+        with self._lock:
+            return [
+                i for i, m in enumerate(self._metadata)
+                if m["noc_category"] == category
+            ]
 
     def _sub_search(self, emb_matrix, query_vec, cat_idx, k):
-        """Build sub-index from category rows, search, return (scores, local→global map)."""
-        sub_emb   = emb_matrix[cat_idx].astype("float32")
+        with self._lock:
+            sub_emb = emb_matrix[cat_idx].astype("float32")
         sub_index = faiss.IndexFlatIP(sub_emb.shape[1])
         sub_index.add(sub_emb)
-        k_actual  = min(k * 2, sub_index.ntotal)
+        k_actual = min(k * 2, sub_index.ntotal)
         scores, local_idxs = sub_index.search(query_vec, k=k_actual)
         return scores[0], local_idxs[0]
 
@@ -60,53 +97,43 @@ class NOCRetriever:
         category: str,
         top_k: int = 3,
         min_score: float = 0.35,
-        alpha: float = 0.55,   # weight for problem_index score
+        alpha: float = 0.55,
     ) -> list[dict]:
-        """
-        Blend combined + problem index scores for best results.
+        # Load model outside lock — it's read-only and thread-safe
+        from embeddings import embed_query, MODEL_NAME
+        from sentence_transformers import SentenceTransformer
 
-        Args:
-            query:     Raw problem statement
-            category:  Predicted NOC category
-            top_k:     Results to return
-            min_score: Minimum blended score threshold
-            alpha:     Weight given to problem_index (1-alpha = combined)
-        """
-        query_vec = embed_query(query, self.model)
-        cat_idx   = self._category_indices(category)
+        if not hasattr(self, "_embed_model"):
+            self._embed_model = SentenceTransformer(MODEL_NAME)
+
+        query_vec = embed_query(query, self._embed_model)
+
+        with self._lock:
+            cat_idx      = self._category_indices(category)
+            combined_emb = self._combined_emb
+            problem_emb  = self._problem_emb
+            metadata     = self._metadata
 
         if len(cat_idx) < top_k:
-            print(f"  Warning: only {len(cat_idx)} incidents in '{category}'")
-            cat_idx = list(range(len(self.metadata)))  # use all
+            cat_idx = list(range(len(metadata)))
 
-        # Search both indexes within category
-        c_scores, c_local = self._sub_search(
-            self.combined_emb, query_vec, cat_idx, top_k
-        )
-        p_scores, p_local = self._sub_search(
-            self.problem_emb, query_vec, cat_idx, top_k
-        )
+        c_scores, c_local = self._sub_search(combined_emb, query_vec, cat_idx, top_k)
+        p_scores, p_local = self._sub_search(problem_emb,  query_vec, cat_idx, top_k)
 
-        # Build score maps: local_idx → score
         c_map = {li: s for li, s in zip(c_local, c_scores) if li >= 0}
         p_map = {li: s for li, s in zip(p_local, p_scores) if li >= 0}
 
-        # Union of all candidates
-        all_local = set(c_map) | set(p_map)
-
         blended = []
-        for li in all_local:
-            c_s   = float(c_map.get(li, 0.0))
-            p_s   = float(p_map.get(li, 0.0))
-            score = (1 - alpha) * c_s + alpha * p_s
+        for li in set(c_map) | set(p_map):
+            score = (1 - alpha) * float(c_map.get(li, 0.0)) + \
+                         alpha  * float(p_map.get(li, 0.0))
             if score >= min_score:
-                global_i = cat_idx[li]
-                blended.append((score, global_i))
+                blended.append((score, cat_idx[li]))
 
         blended.sort(reverse=True)
         results = []
         for score, global_i in blended[:top_k]:
-            meta = self.metadata[global_i]
+            meta = metadata[global_i]
             results.append({
                 **meta,
                 "similarity_score": round(score, 4),
@@ -124,8 +151,6 @@ class NOCRetriever:
     ) -> list[dict]:
         results = self.search(query, primary_category, top_k)
         if confidence < 0.70 and fallback_category:
-            print(f"  Low confidence ({confidence:.0%}) — "
-                  f"also searching '{fallback_category}'")
             fallback = self.search(query, fallback_category, top_k)
             seen = {r["incident_id"] for r in results}
             for r in fallback:
@@ -133,9 +158,12 @@ class NOCRetriever:
                     results.append(r)
                     seen.add(r["incident_id"])
             results = sorted(
-                results, key=lambda x: x["similarity_score"], reverse=True
+                results,
+                key=lambda x: x["similarity_score"],
+                reverse=True,
             )[:top_k]
         return results
+
 
 
 def _print_result(rank, r):
